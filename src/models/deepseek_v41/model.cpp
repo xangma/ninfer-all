@@ -394,7 +394,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             std::to_string(dspark_config->top_k) +
                                             " experts a row routes to");
             }
-            for (const auto& ranking : kDSparkExpertRanking) {
+            constexpr artifact::ArtifactId calibrated{
+                std::byte{0xc3}, std::byte{0xbf}, std::byte{0x54}, std::byte{0x9e},
+                std::byte{0x38}, std::byte{0x4c}, std::byte{0x46}, std::byte{0xbf},
+                std::byte{0x9c}, std::byte{0xc7}, std::byte{0x84}, std::byte{0xa8},
+                std::byte{0xc1}, std::byte{0x5e}, std::byte{0x6f}, std::byte{0x2f},
+            };
+            const auto& rankings = reader.artifact_id() == calibrated ? kDSpark1214Ranking
+                                                                       : kDSparkExpertRanking;
+            for (const auto& ranking : rankings) {
                 std::vector<std::int32_t> kept(ranking.begin(),
                                                ranking.begin() + keep);
                 std::sort(kept.begin(), kept.end());

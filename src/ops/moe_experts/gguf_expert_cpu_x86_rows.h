@@ -17,6 +17,7 @@
 
 #include <immintrin.h>
 
+#include <array>
 #include <cstring>
 #include <type_traits>
 
@@ -339,35 +340,28 @@ inline void iq_factors(const std::uint8_t* block, Group& out) {
     }
 }
 
-inline __m128i u8x4(const std::uint8_t* p) {
-    return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(load32(p))));
-}
+// Fold IQ1_M's per-row offset into the grid. The low 11 bits select an IQ1_S row.
+// Bit 11 changes its offset from +1 to -1, in the units used by the integer products.
+alignas(64) const auto iq1m_grid = [] {
+    std::array<std::uint64_t, 4096> grid{};
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        const auto row = iq1s_grid[i & 2047];
+        const int bias = i < 2048 ? 1 : -1;
+        for (int shift = 0; shift < 64; shift += 8) {
+            const auto code = std::uint8_t(row >> shift);
+            grid[i] |= std::uint64_t(std::uint8_t(8 * code + bias)) << shift;
+        }
+    }
+    return grid;
+}();
 
-// IQ1_M forms its grid indices in a register: a slice's two qh bytes hold a nibble a grid row,
-// the index's top three bits and the row's offset (the other i-quants form theirs one at a time,
-// which measured faster for them). The qh nibbles of slice `sub`, lane l the l-th row's.
-inline __m128i iq1m_nibbles(const std::uint8_t* block, int sub) {
-    std::uint16_t qh;
-    std::memcpy(&qh, block + 32 + 2 * sub, 2);
-    return _mm_srlv_epi32(_mm_set1_epi32(qh), _mm_setr_epi32(0, 4, 8, 12));
-}
-inline __m128i iq1m_index(const std::uint8_t* block, int sub, __m128i nibbles) {
-    return _mm_or_si128(u8x4(block + 4 * sub), _mm_slli_epi32(_mm_and_si128(nibbles, _mm_set1_epi32(7)), 8));
-}
-// IQ1_M's codes from its grid rows: eight times each (at most 16: no bit leaves its byte) less 7,
-// or 9 where the row's nibble has bit 3.
-inline __m256i iq1m_values(__m256i rows, __m128i nibbles) {
-    const __m256i nine = _mm256_cmpeq_epi64(_mm256_cvtepi32_epi64(_mm_and_si128(nibbles, _mm_set1_epi32(8))),
-                                            _mm256_set1_epi64x(8));
-    const __m256i offsets = _mm256_add_epi8(_mm256_set1_epi8(7), _mm256_and_si256(nine, _mm256_set1_epi8(2)));
-    return _mm256_sub_epi8(_mm256_slli_epi16(_mm256_add_epi8(rows, _mm256_set1_epi8(1)), 3), offsets);
-}
-// IQ1_M's four grid rows by loads, row l at index lane l (stored, then read back as scalars).
-inline __m256i load64_rows(const std::uint64_t* table, __m128i index) {
-    alignas(16) std::int32_t at[4];
-    _mm_store_si128(reinterpret_cast<__m128i*>(at), index);
-    return _mm256_setr_epi64x(static_cast<long long>(table[at[0]]), static_cast<long long>(table[at[1]]),
-                              static_cast<long long>(table[at[2]]), static_cast<long long>(table[at[3]]));
+// ggml already stores each seven-bit sign pattern as eight 0x00 or 0xff bytes.
+// Set the low bit to get +1 or -1 for the signed dot products.
+inline __m256i iq_signs(unsigned a, unsigned b, unsigned c, unsigned d) {
+    const auto mask = _mm256_setr_epi64x(
+        static_cast<long long>(ksigns64[a]), static_cast<long long>(ksigns64[b]),
+        static_cast<long long>(ksigns64[c]), static_cast<long long>(ksigns64[d]));
+    return _mm256_or_si256(mask, _mm256_set1_epi8(1));
 }
 
 // Slice `sub` of an i-quant block: its magnitudes and signs.
@@ -385,11 +379,6 @@ inline void iq_slice(const std::uint8_t* block, int sub, __m256i& magnitude, __m
                                static_cast<long long>(iq1s_grid[qs[2] | ((unsigned(qh) << 2) & 0x700U)]),
                                static_cast<long long>(iq1s_grid[qs[3] | ((unsigned(qh) >> 1) & 0x700U)])),
             _mm256_set1_epi8(1));
-    } else if constexpr (F == QType::GGUF_IQ1_M) {
-        const __m128i nibbles = iq1m_nibbles(block, sub);
-        const __m256i value   = iq1m_values(load64_rows(iq1s_grid, iq1m_index(block, sub, nibbles)), nibbles);
-        magnitude             = _mm256_sign_epi8(value, value);
-        sign                  = value; // never zero
     } else if constexpr (F == QType::GGUF_IQ2_XXS || F == QType::GGUF_IQ3_XXS) {
         const std::uint8_t* qs = block + 2 + 8 * sub;
         std::uint32_t aux;
@@ -406,11 +395,7 @@ inline void iq_slice(const std::uint8_t* block, int sub, __m256i& magnitude, __m
                 static_cast<int>(iq3xxs_grid[qs[3]]), static_cast<int>(iq3xxs_grid[qs[2]]),
                 static_cast<int>(iq3xxs_grid[qs[1]]), static_cast<int>(iq3xxs_grid[qs[0]]));
         }
-        const std::uint32_t bits = std::uint32_t(ksigns_iq2xs[aux & 127U]) |
-                                   std::uint32_t(ksigns_iq2xs[(aux >> 7) & 127U]) << 8 |
-                                   std::uint32_t(ksigns_iq2xs[(aux >> 14) & 127U]) << 16 |
-                                   std::uint32_t(ksigns_iq2xs[(aux >> 21) & 127U]) << 24;
-        sign = sign_bytes(bits);
+        sign = iq_signs(aux & 127U, (aux >> 7) & 127U, (aux >> 14) & 127U, (aux >> 21) & 127U);
     } else if constexpr (F == QType::GGUF_IQ2_S) {
         const std::uint8_t* qs = block + 2 + 4 * sub;
         const unsigned qh      = block[66 + sub];
@@ -427,10 +412,7 @@ inline void iq_slice(const std::uint8_t* block, int sub, __m256i& magnitude, __m
                                        static_cast<long long>(iq2xs_grid[q[1] & 511U]),
                                        static_cast<long long>(iq2xs_grid[q[2] & 511U]),
                                        static_cast<long long>(iq2xs_grid[q[3] & 511U]));
-        sign = sign_bytes(std::uint32_t(ksigns_iq2xs[q[0] >> 9]) |
-                          std::uint32_t(ksigns_iq2xs[q[1] >> 9]) << 8 |
-                          std::uint32_t(ksigns_iq2xs[q[2] >> 9]) << 16 |
-                          std::uint32_t(ksigns_iq2xs[q[3] >> 9]) << 24);
+        sign = iq_signs(q[0] >> 9, q[1] >> 9, q[2] >> 9, q[3] >> 9);
     } else if constexpr (F == QType::GGUF_IQ3_S) {
         const std::uint8_t* qs = block + 2 + 8 * sub;
         const unsigned qh      = block[66 + sub];
@@ -451,11 +433,45 @@ inline void iq_slice(const std::uint8_t* block, int sub, __m256i& magnitude, __m
     }
 }
 
+template <class Consume>
+inline void iq1m_slices(const std::uint8_t* block, const Consume& consume) {
+    // Expand all 32 grid indices together. Each byte after the 32 low bytes
+    // holds the high nibbles of two adjacent indices, even first.
+    const auto h  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32));
+    const auto m  = _mm_set1_epi8(15);
+    const auto lo = _mm_and_si128(h, m);
+    const auto hi = _mm_and_si128(_mm_srli_epi16(h, 4), m);
+    alignas(32) std::uint16_t idx[32];
+    for (int b = 0; b < 2; ++b) {
+        const auto high = b ? _mm_unpackhi_epi8(lo, hi) : _mm_unpacklo_epi8(lo, hi);
+        const auto low  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16 * b));
+        auto* pair = reinterpret_cast<__m128i*>(idx + 16 * b);
+        _mm_store_si128(pair, _mm_unpacklo_epi8(low, high));
+        _mm_store_si128(pair + 1, _mm_unpackhi_epi8(low, high));
+    }
+    for (int sub = 0; sub < 8; ++sub) {
+        const auto* at = idx + 4 * sub;
+        const auto values = _mm256_setr_epi64x(
+            static_cast<long long>(iq1m_grid[at[0]]), static_cast<long long>(iq1m_grid[at[1]]),
+            static_cast<long long>(iq1m_grid[at[2]]), static_cast<long long>(iq1m_grid[at[3]]));
+        consume(sub, values);
+    }
+}
+
 // An i-quant group is one 256-value block.
 template <QType F>
 inline void decode_iq(const std::uint8_t* block, Group& out) {
     iq_factors<F>(block, out);
-    for (int sub = 0; sub < 8; ++sub) { iq_slice<F>(block, sub, out.magnitude[sub], out.sign[sub]); }
+    if constexpr (F == QType::GGUF_IQ1_M) {
+        iq1m_slices(block, [&](int sub, __m256i values) {
+            out.sign[sub] = values;
+            out.magnitude[sub] = _mm256_abs_epi8(values);
+        });
+    } else {
+        for (int sub = 0; sub < 8; ++sub) {
+            iq_slice<F>(block, sub, out.magnitude[sub], out.sign[sub]);
+        }
+    }
 }
 
 template <QType F>
@@ -484,27 +500,40 @@ void iq_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
         }
         return dots(u);
     };
-    // One token: each slice's products as it is decoded, with no group kept for other tokens.
-    [[maybe_unused]] const auto single = [&x, &dots](const std::uint8_t* row, int g, int,
-                                                     Group& group) {
-        const std::uint8_t* block = row + std::size_t(g) * bytes;
-        iq_factors<F>(block, group);
-        const std::int8_t* a = x.codes(0) + g * 256;
-        __m256i u[8];
-        for (int i = 0; i < 8; ++i) {
-            __m256i magnitude, sign;
-            iq_slice<F>(block, i, magnitude, sign);
-            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i));
-            u[i] = dot_u8s8(magnitude, delta ? v : _mm256_sign_epi8(v, sign));
-        }
-        return dots(u);
-    };
     constexpr Form form = halves ? Form::Halves : delta ? Form::Delta : Form::Whole;
-    if constexpr (F == QType::GGUF_IQ1_S || F == QType::GGUF_IQ1_M) {
-        // IQ1's one-token rows decode each group whole before its products, as wider calls do:
-        // on an EPYC 7K62 its slice-by-slice products were 3-4% slower.
+    if constexpr (F == QType::GGUF_IQ1_M) {
+        // A single token consumes each slice once. Dot it as soon as its grid
+        // values are ready instead of writing two vectors for later reuse.
+        const auto single = [&x, &dots](const std::uint8_t* row, int g, int, Group& group) {
+            const auto* block = row + std::size_t(g) * bytes;
+            iq_factors<F>(block, group);
+            const auto* a = x.codes(0) + g * 256;
+            __m256i u[8];
+            iq1m_slices(block, [&](int sub, __m256i values) {
+                const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * sub));
+                u[sub] = dot_u8s8(_mm256_abs_epi8(values), _mm256_sign_epi8(v, values));
+            });
+            return dots(u);
+        };
+        rows_in_lane_order<form>(w, x, row_begin, row_end, y, y_stride, decode, dot, single);
+    } else if constexpr (F == QType::GGUF_IQ1_S) {
         rows_in_lane_order<form>(w, x, row_begin, row_end, y, y_stride, decode, dot);
     } else {
+        // For one token, compute the products as each slice is decoded.
+        const auto single = [&x, &dots](const std::uint8_t* row, int g, int,
+                                          Group& group) {
+            const std::uint8_t* block = row + std::size_t(g) * bytes;
+            iq_factors<F>(block, group);
+            const std::int8_t* a = x.codes(0) + g * 256;
+            __m256i u[8];
+            for (int i = 0; i < 8; ++i) {
+                __m256i magnitude, sign;
+                iq_slice<F>(block, i, magnitude, sign);
+                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i));
+                u[i] = dot_u8s8(magnitude, delta ? v : _mm256_sign_epi8(v, sign));
+            }
+            return dots(u);
+        };
         rows_in_lane_order<form>(w, x, row_begin, row_end, y, y_stride, decode, dot, single);
     }
 }

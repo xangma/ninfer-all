@@ -8,6 +8,7 @@
 // After the bridge, which brings the CUDA host definitions fixed_point.cuh's qualifiers need.
 #include "ops/common/fixed_point.cuh"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -17,13 +18,14 @@ namespace {
 
 namespace gguf = ops::gguf;
 
-// Rows per task are a multiple of 16 (64 bytes of FP32 outputs). A [gate; up] task takes rows of
-// one expert's gate or up, a down task the same rows of every CPU expert, so that no two tasks add
-// to the same sums.
+// Down tasks own disjoint rows of every CPU expert, so no two tasks add to the same sums.
+// Keep each task a multiple of 16 rows (64 bytes of FP32 output).
 constexpr int kRowQuantum = 16;
 
 template <class Job>
-void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
+void run(CpuSpinPool* pool, std::size_t count, Job&& job,
+         const std::function<void()>* submit = nullptr) {
+    if (pool && submit) { return pool->run(count, job, *submit); }
     if (pool) { return pool->run(count, job); }
     for (std::size_t i = 0; i < count; ++i) { job(i); }
 }
@@ -107,46 +109,48 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         job.rows.resize(n * hidden_);
     }
 
-    // Gate and up rows: the stored [gate; up] matrix's first and second `width` rows.
+    // Each worker owns whole 32-value quantization groups. Finish gate, up, SwiGLU and
+    // quantization on those rows before handing the middle to the down projection.
+    constexpr int kGroup = 32;
     std::vector<RowPart> parts;
     double cost = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const double one = ExpertSplit::cpu_work(1.0, int(jobs_[i].pairs.size()));
         parts.push_back({width_, one});
-        parts.push_back({width_, one});
         cost += one;
     }
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
-    auto tasks                  = row_tasks(parts, threads, kRowQuantum);
+    auto tasks                  = row_tasks(parts, threads, kGroup);
+    // Start the largest pieces first so the final workers have short pieces
+    // left to steal. Tasks own disjoint quantization groups.
+    std::sort(tasks.begin(), tasks.end(), [&](const RowTask& a, const RowTask& b) {
+        return parts[a.part].cost * (a.end - a.begin) > parts[b.part].cost * (b.end - b.begin);
+    });
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const RowTask& task = tasks[index];
-        Job& job            = jobs_[task.part / 2];
-        const bool is_up    = (task.part & 1U) != 0;
-        const ops::GgufCpuMatrix w{
-            layer.gate_up,
-            job.gate_up + (is_up ? std::size_t(width_) * layer.gate_up_row_bytes : 0),
+        Job& job            = jobs_[task.part];
+        const ops::GgufCpuMatrix gate{layer.gate_up, job.gate_up, layer.gate_up_row_bytes,
+                                      width_, hidden_};
+        const ops::GgufCpuMatrix up{
+            layer.gate_up, job.gate_up + std::size_t(width_) * layer.gate_up_row_bytes,
             layer.gate_up_row_bytes, width_, hidden_};
-        ops::gguf_cpu_rows(w, job.input, task.begin, task.end,
-                           (is_up ? job.up : job.gate).data(), width_, backend_);
-    });
+        ops::gguf_cpu_rows(gate, job.input, task.begin, task.end, job.gate.data(), width_, backend_);
+        ops::gguf_cpu_rows(up, job.input, task.begin, task.end, job.up.data(), width_, backend_);
+        for (std::size_t j = 0; j < job.pairs.size(); ++j) {
+            const std::size_t at = j * width_ + task.begin;
+            ops::gguf_cpu_clamped_swiglu_bf16(
+                job.gate.data() + at, job.up.data() + at, std::size_t(task.end - task.begin),
+                scales[job.tokens[j]], limit_, job.middle_bf16.data() + at, backend_);
+            job.middle.quantize_bf16(int(j), job.middle_bf16.data() + j * width_,
+                                     task.begin / kGroup, task.end / kGroup);
+        }
+    }, work.submit);
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
     const auto middle    = Clock::now();
-    // The BF16 middle, as the GPU stores it before quantizing it for the down rows, a pair a task.
-    std::vector<std::pair<std::uint32_t, int>> columns;
-    for (std::size_t i = 0; i < count; ++i) {
-        for (int j = 0; j < int(jobs_[i].pairs.size()); ++j) { columns.emplace_back(i, j); }
-    }
-    run(work.pool, columns.size(), [&](std::size_t index) {
-        const auto [i, j]    = columns[index];
-        Job& job             = jobs_[i];
-        const std::size_t at = std::size_t(j) * width_;
-        ops::gguf_cpu_clamped_swiglu_bf16(job.gate.data() + at, job.up.data() + at,
-                                          std::size_t(width_), scales[job.tokens[std::size_t(j)]],
-                                          limit_, job.middle_bf16.data() + at, backend_);
-        job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());
-    });
     const RowPart down{hidden_, cost};
-    tasks = row_tasks(std::span(&down, 1), threads, kRowQuantum);
+    // Each down task works on all CPU experts. Use finer pieces to limit
+    // the cost of the last wave, still aligned to whole output cache lines.
+    tasks = row_tasks(std::span(&down, 1), 2 * threads, kRowQuantum);
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const int begin = tasks[index].begin;
         const int end   = tasks[index].end;

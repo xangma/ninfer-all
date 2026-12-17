@@ -275,7 +275,8 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
 // narrow calls between them, no cache: the second span prefetches every layer after the first
 // while the layer before it runs, through the decode pass, and a layer's repeated calls and its
 // prefetched bank serve every miss.
-int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path& path) {
+int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path& path,
+                  bool sequential = false) {
     Fixture fixture(disk, path);
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
@@ -283,6 +284,7 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     options.pair_capacity = kPairs;
     options.cache_bytes   = 0;
     options.staging_bytes = 4096;
+    options.sequential_prefetch = sequential;
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer wide(kPairs * 4), narrow(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -323,7 +325,9 @@ int span_prefetch(DeviceContext& device, bool disk, const std::filesystem::path&
     const auto prefetched = after.prefetched_layers - before.prefetched_layers;
     const auto reuses     = after.bank_reuses - before.bank_reuses;
     const bool ok = !bad && count == std::uint64_t(5) * kLayers * kPairs &&
-                    prefetched == kLayers - 1 && reuses == std::uint64_t(2 * kLayers - 1) * kExperts;
+                    before.prefetched_layers == (sequential ? kLayers - 1 : 0) &&
+                    prefetched == kLayers - 1 &&
+                    reuses == kLayers * kExperts + (kLayers - 1) * (sequential ? 2 : kExperts);
     std::printf("%s span prefetch bad=%llu pairs=%llu prefetched=%llu bank_reuses=%llu %s\n",
                 disk_label(disk), bad, count, (unsigned long long)prefetched,
                 (unsigned long long)reuses, ok ? "PASS" : "FAIL");
@@ -728,7 +732,7 @@ __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, c
 // (`routed` ten of the sixteen experts) leave the CPU its share too and bring in no other layer's
 // bank.
 int cpu_share(DeviceContext& device, bool disk, double share, const std::filesystem::path& path,
-              int routed = 6) {
+              int routed = 6, bool pipeline = false) {
     Fixture fixture(disk, path);
     PairEcho echo;
     ExpertDeliveryOptions options;
@@ -765,15 +769,16 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
             const ExpertDelivery::Input inputs[3]{{id, third * 4},
                                                   {id + third, third * 4},
                                                   {id + 2 * third, (kPairs - 2 * third) * 4}};
-            const auto call = delivery.begin(l, id, kPairs, device.stream, {inputs, 3});
+            const auto call = delivery.begin(l, id, kPairs, device.stream, {inputs, 3}, pipeline);
             inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(l), call.cached_ids, kPairs, l,
                 static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
             delivery.await(device.stream);
-            inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(l), call.missing_ids, kPairs, l,
-                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
             // Without the CPU's experts: the list the host rewrote.
             listed<<<1, 256, 0, device.stream>>>(call.missing_ids, kPairs, call.missing_experts,
                                                  static_cast<unsigned long long*>(failures.p));
+            if (call.pipelined) { delivery.await_products(device.stream); }
+            inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
             partition<<<kPairs / 256, 256, 0, device.stream>>>(
                 static_cast<const std::int32_t*>(ids.p), call.cached_ids, call.missing_ids,
                 static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
@@ -1305,11 +1310,13 @@ int main(int argc, char** argv) {
                 for (const double share : {0.5, 1.0}) {
                     for (const int routed : {6, 10}) {
                         failures += cpu_share(device, disk, share, path, routed);
+                        if (!disk) { failures += cpu_share(device, disk, share, path, routed, true); }
                     }
                 }
                 failures += elastic_cache(device, disk, path);
                 failures += lent_banks(device, disk, path);
                 failures += span_prefetch(device, disk, path);
+                if (!disk) { failures += span_prefetch(device, disk, path, true); }
                 failures += lent_landing(device, disk, path);
                 for (const std::uint32_t top_k : {0U, 8U}) { failures += prompt_settle(device, disk, top_k, path); }
             }

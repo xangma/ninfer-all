@@ -1512,6 +1512,8 @@ struct Executor::Impl {
         ExpertDeliveryOptions transport;
         transport.pair_capacity   = options.prefill_chunk * config.top_k_experts;
         transport.top_k           = config.top_k_experts;
+        transport.sequential_prefetch =
+            expert_ranges.empty() && model.expert_residency() == ExpertResidency::Host;
         transport.cache_bytes     = options.expert_cache_bytes;
         transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
         transport.elastic         = growing;
@@ -3331,8 +3333,6 @@ struct Executor::Impl {
             return;
         }
         void* routing_space = workspace->alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data;
-        const gguf::MoeRouting routing =
-            gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation, the route weights and the guard's factors.
         const bool cpu = cpu_experts && vector && t <= CpuExperts::kMaxTokens;
@@ -3347,8 +3347,12 @@ struct Executor::Impl {
                 ExpertDelivery::Input{scale, cpu ? CpuExperts::scale_bytes(t) : 0}};
             call = delivery->begin(std::size_t(p.delivery_layer), ids, std::uint32_t(pairs), stream,
                                    cpu ? std::span<const ExpertDelivery::Input>(inputs)
-                                       : std::span<const ExpertDelivery::Input>());
+                                       : std::span<const ExpertDelivery::Input>(),
+                                   cpu && model.expert_residency() == ExpertResidency::Host);
         }
+        // Delivery only needs the original IDs. Sort them while the host handles misses.
+        const gguf::MoeRouting routing =
+            gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
         const auto* tables = p.delivery_layer >= 0 ? delivery->tables(std::size_t(p.delivery_layer))
                                                    : static_cast<const void* const*>(p.tables.p);
         const auto [gate_up_aligned, down_aligned] =
@@ -3375,12 +3379,13 @@ struct Executor::Impl {
             gguf::MoeOutput out;
             out.weighted = fixed;
             out.weights  = weights;
-            const auto compute = [&](const gguf::MoeRouting& part) {
+            const auto compute = [&](const gguf::MoeRouting& part, bool wait_down = false) {
                 gguf::moe_vector_product(p.gate_up_type, gate_up, part, max_active, k, k, xq, t,
                                          rows, chunk, stream);
                 kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle,
                                         w, stream);
                 gguf::quantize_vector_activation(middle, w, pairs, nullptr, act2, stream);
+                if (wait_down) { delivery->await_products(stream); }
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, act2, pairs,
                                          out, chunk, stream);
             };
@@ -3398,7 +3403,7 @@ struct Executor::Impl {
                 compute(stage(call->cached_experts));
                 shared(narrow_xq);
                 delivery->await(stream);
-                compute(stage(call->missing_experts));
+                compute(stage(call->missing_experts), call->pipelined);
                 if (call->cpu != nullptr) {
                     kernels::add_fixed(fixed, call->products, call->cpu, std::int64_t(t) * hidden, stream);
                 }
@@ -3411,12 +3416,13 @@ struct Executor::Impl {
             return;
         }
         shared(xq);
-        if (call) { delivery->await(stream); }
+        // Input packing is independent of the incoming weights. Wait at their first use.
         if (matrix_route(p, true, p.gate_up_type, 2 * w, hidden, t)) {
             void* act = workspace->alloc_bytes(gguf::moe_matrix_activation_bytes(hidden, pairs)).data;
             gguf::quantize_moe_matrix_activation(
                 gguf::moe_matrix_activation(p.gate_up_type, hidden, options.nvfp4_a4), xb, routing,
                 pairs, k, act, stream);
+            if (call) { delivery->await(stream); }
             gguf::moe_matrix_product(p.gate_up_type, gate_up, routing, max_active, pairs, true, act,
                                      gu, stream);
         } else {
@@ -3424,6 +3430,7 @@ struct Executor::Impl {
             gguf::quantize_vector_activation(xb, hidden, t, nullptr, act, stream);
             gguf::MoeOutput out;
             out.f32 = gu;
+            if (call) { delivery->await(stream); }
             gguf::moe_vector_product(p.gate_up_type, gate_up, routing, max_active, k, k, act, t, out,
                                      8, stream);
         }

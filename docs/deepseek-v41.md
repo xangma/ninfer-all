@@ -323,10 +323,14 @@ message is text. NInfer's frontend reads special-token spellings in any part of 
 as the tokens, as for 1017; a message that spells one out is tokenized differently from the
 release's encoder.
 
-The built-in expert routing profile (`--expert-placement hot`, the device cache's first contents)
-and the drafter's expert ranking (`--draft-experts`) were counted on 1017; 1214 routes differently,
-so they rank 1214's experts less well until they are counted for it. Jason Titus's loop adapter was
-trained on 1017's weights and is not meant for 1214.
+The built-in target routing profile and the default DSpark expert ranking were measured on
+1017. This fork uses a separate DSpark ranking for the 1214 artifact with ID
+`c3bf549e384c46bf9cc784a8c15e6f2f`. It orders each block's experts by route frequency across
+1,079 calibration rounds with all 128 experts available. Seven prompts covering code, statistics
+and prose were separate from the timed coding conversation. The ranking changes which experts
+`--draft-experts` retains when the drafter is reduced. Full target verification remains enabled.
+Other artifact IDs use the original ranking. Jason Titus's loop adapter was trained on 1017's
+weights and is not meant for 1214.
 
 ## Running
 
@@ -389,7 +393,13 @@ cache and its rounds):
   write them into device memory ([disk expert reads](expert-disk-reads.md)).
 - **Layer banks and cache.** A prompt chunk's experts missing from the cache land in a whole-layer
   bank laid out like the resident bank; two banks let the next layer arrive while the current one
-  computes. `--expert-cache-mib` (default: what is free after startup) holds the experts decode
+  computes. On a single GPU with host experts, the first wide prompt pass can already
+  start copies for the next block. It selects up to one uncached expert per 24 input tokens
+  in the chunk, capped at one eighth of the next block's experts. The selection favours
+  frequent routes and copies them in expert order. Later passes use the same budget.
+  Actual routes still determine which experts run. Any other required weights arrive on
+  demand. With only one bank there is no lookahead.
+  `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   one for the model's experts a block: the release's, recorded on summaries of four corpora and on
   chat, code and reasoning requests, or the [Coder build's](#coder-build), recorded on 48 coding,
@@ -407,10 +417,22 @@ the stored blocks while the GPU copies and runs the rest; the GPU then adds the 
 own:
 
 - **The split.** `--expert-dma-share auto` (the default) gives each call the split whose copies and
-  CPU products end soonest by the copy and CPU times of earlier calls; a fixed `F` copies that
-  fraction of the misses and leaves the CPU the experts with the fewest pairs; `1` copies every
-  miss. `--expert-cpu-threads N` sets the pool, by default one thread per physical core and at
+  CPU products end soonest by the copy and CPU times of earlier calls. The engine learns those
+  times separately for each pool of layers with the same expert storage layout. This lets it
+  account for differences in CPU work per byte across quantization formats. A fixed `F` copies
+  that fraction of the misses and leaves the CPU the experts with the fewest pairs. For equal
+  pair counts the GPU gets first choice of experts with higher historical route counts, so their
+  copies can serve later calls. Equal counts keep expert ID order. `1` copies every miss.
+  `--expert-cpu-threads N` sets the pool, by default one thread per physical core and at
   most half the usable CPUs, pinned and spinning while requests decode.
+- **Decode scheduling.** For host experts on the copy engine, the delivery thread queues
+  transfers while the CPU workers start the larger groups of gate and up rows. The GPU can
+  start its missing experts as soon as the gate and up weights, routing lists and pointer
+  tables are ready. It waits for the down weights and CPU results before the down projection.
+  It then reads the fixed-point sums directly from mapped pinned memory. The copy-kernel
+  and disk paths keep the original single wait. The CPU distributes the down rows in
+  smaller groups to reduce time spent waiting for the last workers. For a single input
+  row on x86, the IQ1_M decoder computes the dot products as it unpacks each slice.
 - **Arithmetic.** For each pair the CPU computes the expert's gate and up rows over the call's q8_1
   activation (the guarded input the GPU quantized, copied to host memory with the route weights and
   guard factors), the clamped SwiGLU with the guard factor taken back, rounded to BF16 and
@@ -460,7 +482,7 @@ per chunk: about 100 GiB a chunk with host experts. With host or disk experts th
 prompt's chunks block by block instead:
 
 - **One sweep per span.** Every chunk of a span passes a block before any passes the next, so the
-  block's bank is filled once for all of them, and the delivery fills the next block's bank while
+  block's bank is filled once for all of them, and the delivery can start the next block's bank while
   the chunks compute. A chunk's arithmetic is the same as chunk by chunk, so the outputs are the
   same ([below](#numerical-checks)).
 - **Span length.** Eight chunks (16,384 tokens), four or two, within `--max-context`: the longest

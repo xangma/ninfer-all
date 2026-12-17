@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +68,9 @@ public:
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
+        // Optional launch on the service thread once the first CPU jobs are
+        // running. If unused, delivery issues it after compute returns.
+        const std::function<void()>* submit = nullptr;
     };
 
     struct Done {
@@ -77,7 +81,7 @@ public:
     };
 
     // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
-    // thread, after the call's copies are issued.
+    // thread. A pipelined call can submit its transfers during compute.
     virtual Done compute(const Work& work) = 0;
 };
 
@@ -110,6 +114,9 @@ struct ExpertDeliveryOptions {
     // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
     // and the next wide call takes its bank back.
     bool lend_banks = true;
+    // Wide calls visit layers in order. Start the next bank on the first pass and
+    // bound speculative copies by prompt length, including on subsequent passes.
+    bool sequential_prefetch = false;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
     // can give slots back to memory that grows (shrink_cache) and take them again (grow_cache).
@@ -242,10 +249,13 @@ public:
         const std::int32_t* missing_ids     = nullptr;
         const std::int32_t* cached_experts  = nullptr;
         const std::int32_t* missing_experts = nullptr;
-        // With a CPU share, after await(): the CPU's products (ExpertCpuOptions::product_bytes),
-        // valid when *cpu is nonzero.
+        // With a CPU share, read the products (ExpertCpuOptions::product_bytes)
+        // after the final wait and only if *cpu is nonzero.
         const void* products = nullptr;
         const std::int32_t* cpu = nullptr;
+        // When set, await() releases the missing routes and first blob only.
+        // Before using other blobs or CPU sums, call await_products().
+        bool pipelined = false;
     };
     struct Input {
         const void* data = nullptr;
@@ -254,13 +264,17 @@ public:
 
     // Capturable. The next begin must follow every consumer of the preceding call on stream, and
     // every begin needs its await. Cached pairs can run immediately. Missing pairs run only after
-    // await(); with a CPU share they exclude the CPU's pairs, whose products the family adds then.
+    // await(). They exclude CPU pairs, whose products the family adds after the final wait.
     // Neither set drops or renormalizes routes; an expert's pairs all fall in one set. `inputs`
     // (device ranges, ExpertCpuOptions::input_bytes in all) reach the CPU's products; a call
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
-                             cudaStream_t stream, std::span<const Input> inputs = {});
+                             cudaStream_t stream, std::span<const Input> inputs = {},
+                             bool pipeline_cpu = false);
     void await(cudaStream_t stream);
+    // Required once after await() on a pipelined call before reading blobs
+    // beyond the first, using CPU products or starting another call.
+    void await_products(cudaStream_t stream);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of

@@ -50,6 +50,7 @@
 // and by at most one or two steps of the format there. Values that pass through without arithmetic
 // before an exact rounding must match exactly.
 
+#include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -2656,7 +2657,8 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
     d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(tokens) + cpu.weight_bytes(tokens),
                          md::CpuExperts::scale_bytes(tokens));
     std::size_t done_bytes = 0;
-    const auto on_cpu      = [&](const std::vector<std::int32_t>& experts) {
+    CpuSpinPool workers(4, false);
+    const auto on_cpu = [&](const std::vector<std::int32_t>& experts, CpuSpinPool* pool = nullptr) {
         std::vector<std::vector<const std::byte*>> blobs;
         for (const std::int32_t e : experts) {
             const auto b = std::size_t(e % distinct);
@@ -2664,6 +2666,7 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
                              reinterpret_cast<const std::byte*>(down[b].data())});
         }
         ExpertCpuProducts::Work work;
+        work.pool     = pool;
         work.experts  = experts;
         work.blobs    = blobs;
         work.ids      = ids;
@@ -2679,6 +2682,7 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
     active.erase(std::unique(active.begin(), active.end()), active.end());
     for (const std::int32_t e : active) { (e % 2 == 0 ? even : odd).push_back(e); }
     const auto all_cpu = on_cpu(active);
+    const auto pooled  = on_cpu(active, &workers);
     std::size_t wrong = 0, zero = 0;
     for (std::size_t i = 0; i < sums; ++i) {
         wrong += all_cpu[i] != whole[i] ? 1 : 0;
@@ -2711,6 +2715,7 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         split_wrong += split[i] != whole[i] || unchanged[i] != gpu_half[i] ? 1 : 0;
         moved += gpu_half[i] != whole[i] ? 1 : 0;
     }
+    report(all_cpu == pooled, std::string("CPU worker sums ") + name + " T=" + std::to_string(tokens));
     report(wrong == 0 && split_wrong == 0 && zero * 100 < sums && moved * 2 > sums &&
                done_bytes == sums * 8 && !even.empty() && !odd.empty(),
            std::string("CPU experts ") + name + " T=" + std::to_string(tokens) + " (" +
