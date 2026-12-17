@@ -59,7 +59,6 @@ private:
         const std::uint8_t* gate_up = nullptr;
         const std::uint8_t* down    = nullptr;
         ops::GgufCpuActivation input, middle;
-        std::vector<float> gate, up, rows;
         std::vector<std::uint16_t> middle_bf16;
     };
 

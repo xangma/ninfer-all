@@ -106,10 +106,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         job.middle.fit(int(n), width_);
         job.input.load_q8_1(layer.gate_up, codes, ds, job.tokens);
         job.middle.reset(layer.down, int(n));
-        job.gate.resize(n * width_);
-        job.up.resize(n * width_);
         job.middle_bf16.resize(n * width_);
-        job.rows.resize(n * hidden_);
     }
 
     // Each worker owns whole 32-value quantization groups. Finish gate, up, SwiGLU and
@@ -123,7 +120,10 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         cost += one;
     }
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
-    auto tasks                  = row_tasks(parts, threads, kGroup);
+    // IQ1_M lookup work has a longer tail. Split its gate and up projections
+    // into more pieces, keeping the same whole-group ownership.
+    const auto lanes = layer.gate_up == QType::GGUF_IQ1_M ? 2 * threads : threads;
+    auto tasks       = row_tasks(parts, lanes, kGroup);
     // Start the largest pieces first so the final workers have short pieces
     // left to steal. Tasks own disjoint quantization groups.
     std::sort(tasks.begin(), tasks.end(), [&](const RowTask& a, const RowTask& b) {
@@ -132,20 +132,30 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const RowTask& task = tasks[index];
         Job& job            = jobs_[task.part];
-        const ops::GgufCpuMatrix gate{layer.gate_up, job.gate_up, layer.gate_up_row_bytes,
-                                      width_, hidden_};
-        const ops::GgufCpuMatrix up{
-            layer.gate_up, job.gate_up + std::size_t(width_) * layer.gate_up_row_bytes,
-            layer.gate_up_row_bytes, width_, hidden_};
-        ops::gguf_cpu_rows(gate, job.input, task.begin, task.end, job.gate.data(), width_, backend_);
-        ops::gguf_cpu_rows(up, job.input, task.begin, task.end, job.up.data(), width_, backend_);
+        // Gate and up values are task-local. Only the middle crosses phases.
+        // Keep the common narrow shapes private to the worker and reuse the
+        // same cache lines when it takes its next tile.
+        const int rows = task.end - task.begin;
+        const std::size_t n = std::size_t(rows) * job.pairs.size();
+        alignas(64) float small[2 * 512];
+        std::vector<float> extra;
+        if (n > 512) {
+            extra.resize(2 * n);
+        }
+        float* gate = n <= 512 ? small : extra.data();
+        float* up = gate + n;
+        const auto* start = job.gate_up + std::size_t(task.begin) * layer.gate_up_row_bytes;
+        const ops::GgufCpuMatrix g{layer.gate_up, start, layer.gate_up_row_bytes, rows, hidden_};
+        const ops::GgufCpuMatrix u{
+            layer.gate_up, start + std::size_t(width_) * layer.gate_up_row_bytes,
+            layer.gate_up_row_bytes, rows, hidden_};
+        ops::gguf_cpu_rows(g, job.input, 0, rows, gate, rows, backend_);
+        ops::gguf_cpu_rows(u, job.input, 0, rows, up, rows, backend_);
         for (std::size_t j = 0; j < job.pairs.size(); ++j) {
-            const std::size_t at = j * width_ + task.begin;
-            ops::gguf_cpu_clamped_swiglu_bf16(
-                job.gate.data() + at, job.up.data() + at, std::size_t(task.end - task.begin),
-                scales[job.tokens[j]], limit_, job.middle_bf16.data() + at, backend_);
-            job.middle.quantize_bf16(int(j), job.middle_bf16.data() + j * width_,
-                                     task.begin / kGroup, task.end / kGroup);
+            auto* middle = job.middle_bf16.data() + j * width_;
+            ops::gguf_cpu_clamped_swiglu_bf16(gate + j * rows, up + j * rows, rows,
+                scales[job.tokens[j]], limit_, middle + task.begin, backend_);
+            job.middle.quantize_bf16(int(j), middle, task.begin / kGroup, task.end / kGroup);
         }
     }, work.submit);
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
@@ -164,12 +174,19 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         }
         for (std::size_t i = 0; i < count; ++i) {
             Job& job = jobs_[i];
-            const ops::GgufCpuMatrix w{layer.down, job.down, layer.down_row_bytes, hidden_, width_};
-            ops::gguf_cpu_rows(w, job.middle, begin, end, job.rows.data(), std::size_t(hidden_), backend_);
+            const int rows = end - begin;
+            const std::size_t n = std::size_t(rows) * job.pairs.size();
+            alignas(64) float small[512];
+            std::vector<float> extra;
+            if (n > 512) { extra.resize(n); }
+            float* output = n <= 512 ? small : extra.data();
+            const ops::GgufCpuMatrix w{layer.down, job.down + std::size_t(begin) * layer.down_row_bytes,
+                                       layer.down_row_bytes, rows, width_};
+            ops::gguf_cpu_rows(w, job.middle, 0, rows, output, rows, backend_);
             for (std::size_t j = 0; j < job.pairs.size(); ++j) {
                 const float weight = weights[job.pairs[j]];
-                const float* row   = job.rows.data() + j * hidden_;
-                std::uint64_t* sum = sums + std::size_t(job.tokens[j]) * hidden_;
+                const float* row = output + j * rows;
+                std::uint64_t* sum = sums + std::size_t(job.tokens[j]) * hidden_ + begin;
 #if defined(__x86_64__) || defined(_M_X64)
                 // The product and power-of-two scale are exact in FP64. SSE2
                 // converts to int64 with ties to even under the default MXCSR.
@@ -177,7 +194,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                     const auto factor = _mm_set_sd(double(weight) * 0x1p32);
                     const auto limit = _mm_set_sd(double(ops::kFixedClamp));
                     const auto low = _mm_set_sd(-double(ops::kFixedClamp));
-                    for (int r = begin; r < end; ++r) {
+                    for (int r = 0; r < rows; ++r) {
                         const auto v = _mm_mul_sd(_mm_set_sd(double(row[r])), factor);
                         // maxsd selects its second argument on NaN.
                         const auto clipped = _mm_min_sd(_mm_max_sd(v, low), limit);
@@ -187,7 +204,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                 }
 #endif
                 // Two's complement: the GPU's unsigned atomic additions, modulo 2^64.
-                for (int r = begin; r < end; ++r) {
+                for (int r = 0; r < rows; ++r) {
                     sum[r] += static_cast<std::uint64_t>(ops::fixed_product(row[r], weight));
                 }
             }
