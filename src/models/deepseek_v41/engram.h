@@ -12,6 +12,7 @@
 
 #include "artifact/reader.h"
 #include "models/deepseek_v41/config.h"
+#include "models/deepseek_v41/engram_format.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
 
@@ -20,11 +21,12 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::deepseek_v41 {
 
-inline constexpr std::uint32_t kEngramRowBytes = 144; // 256 IQ4_NL values
+[[nodiscard]] std::uint32_t engram_row_bytes(std::string_view format);
 
 struct EngramTableSource {
     qwen4_exp::NgramTableLayout layout;

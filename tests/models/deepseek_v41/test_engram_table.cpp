@@ -186,7 +186,7 @@ Object table_tensor(std::uint64_t rows) {
              {"shape", {rows, 256}},
              {"format", "gguf_iq4_nl"},
              {"layout", "gguf_blocks_v1"}},
-            rows * kEngramRowBytes,
+            rows * kEngramIq4RowBytes,
             {}};
 }
 
@@ -258,11 +258,35 @@ int run() {
         return dir.write(name, {{"engram", engram}}, std::move(objects),
                          {{"engram/table", {{"object", "table"}}}});
     };
+    // Q5_K has one 176-byte block per 256 values. Check the on-disk layout
+    // independently of the loader's constants and reject an IQ4_NL substitution.
+    auto q5_config = descriptor(config, digest);
+    q5_config["format"] = "gguf_q5_k";
+    auto q5_tensor = table_tensor(rows);
+    q5_tensor.entry["format"] = "gguf_q5_k";
+    q5_tensor.bytes = rows * 176;
+    const auto q5 = dir.write("q5.ninfer", {{"engram", {{"config", q5_config}}}},
+                              {q5_tensor}, {{"engram/table", {{"object", "table"}}}});
+    const ninfer::artifact::Reader q5_reader(q5);
+    const auto q5_source = engram_table_source(q5_reader, q5, config);
+    require(q5_source.layout.row_bytes == 176 && q5_source.layout.rows == rows &&
+                q5_source.layout.segments.size() == 1 &&
+                q5_source.layout.segments[0].bytes == rows * 176,
+            "Q5_K Engram row stride");
+    refuses([&] { (void)engram_table_source(model_reader, model, config, q5); },
+            "different Engram table", "a table of another format with the same digest");
+    const auto mislabeled = dir.write("wrong.ninfer", {{"engram", {{"config", q5_config}}}},
+                                      {table_tensor(rows)}, {{"engram/table", {{"object", "table"}}}});
+    refuses([&] { (void)engram_table_source(ninfer::artifact::Reader(mislabeled), mislabeled, config); },
+            "described as", "a descriptor disagreeing with the table tensor");
+    refuses([&] { (void)engram_row_bytes("gguf_q6_k"); },
+            "unsupported", "an unknown Engram codec");
+
     const auto plain = table_with("plain.ninfer", {});
     const auto hot   = table_with("hot.ninfer", profile_bytes(rows, fingerprint, ranked));
 
     const auto bare = engram_table_source(model_reader, model, config, plain, true);
-    require(bare.layout.rows == rows && bare.layout.row_bytes == kEngramRowBytes &&
+    require(bare.layout.rows == rows && bare.layout.row_bytes == kEngramIq4RowBytes &&
                 bare.layout.segments.size() == 1 && bare.layout.segments[0].path == plain &&
                 !bare.hot_profile,
             "a table without a profile");

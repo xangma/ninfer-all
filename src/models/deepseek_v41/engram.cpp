@@ -6,6 +6,13 @@
 #include <string>
 
 namespace ninfer::models::deepseek_v41 {
+
+std::uint32_t engram_row_bytes(std::string_view format) {
+    if (format == "gguf_iq4_nl") { return kEngramIq4RowBytes; }
+    if (format == "gguf_q5_k") { return kEngramQ5RowBytes; }
+    throw artifact::ArtifactError("unsupported DeepSeek-V4.1 Engram format: " + std::string(format));
+}
+
 namespace {
 
 using artifact::ArtifactError;
@@ -16,6 +23,7 @@ constexpr const char* kTableBinding = "engram/table";
 // What an `engram` component says about its table, checked against the model's text config.
 struct Descriptor {
     std::string format;
+    std::uint32_t row_bytes = 0;
     std::string digest; // SHA-256 of the table's bytes, lowercase hex
     std::uint64_t rows = 0;
 };
@@ -55,10 +63,7 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     Descriptor out;
     out.rows   = rows;
     out.format = artifact::require_id(c.at("format"), "Engram table format");
-    if (out.format != "gguf_iq4_nl") {
-        throw ArtifactError(artifact.string() + ": the Engram table is stored as " + out.format +
-                            "; the runtime decodes gguf_iq4_nl rows");
-    }
+    out.row_bytes = engram_row_bytes(out.format);
     if (!c.at("table_sha256").is_string()) {
         throw ArtifactError(artifact.string() + ": table_sha256 must be a string");
     }
@@ -86,9 +91,9 @@ qwen4_exp::NgramTableLayout stored_rows(const artifact::Reader& reader,
                             tensor.format + " but described as " + d.format);
     }
     qwen4_exp::NgramTableLayout out;
-    out.row_bytes                   = kEngramRowBytes;
+    out.row_bytes                   = d.row_bytes;
     out.rows                        = d.rows;
-    const std::uint64_t table_bytes = d.rows * kEngramRowBytes;
+    const std::uint64_t table_bytes = d.rows * d.row_bytes;
     if (tensor.shape != artifact::Shape{d.rows, 256} || part.begin != 0 ||
         tensor.bytes != table_bytes) {
         throw ArtifactError(artifact.string() + ": the Engram table has an unexpected geometry");

@@ -67,7 +67,7 @@ constexpr const char* kUsage =
     "                       the budget would serve at best (the 4 KiB pages these reads read\n"
     "                       most)\n"
     "  --row-bytes B        bytes per stored row the budgets are reckoned in (default: the\n"
-    "                       gguf_iq4_nl row, 90 for Flash-Next and 144 for DeepSeek-V4.1; 162 for\n"
+    "                       model row for DeepSeek-V4.1, 90 for Flash-Next; specify 162 for\n"
     "                       the Edge0 FP8 table, 320 for bf16)\n"
     "  --config FILE        options from a launch configuration file (docs/cli.md); the command\n"
     "                       line overrides it, and its `model` names the artifact\n";
@@ -76,7 +76,7 @@ struct Options {
     std::filesystem::path model, out, evaluate;
     std::vector<std::filesystem::path> texts;
     std::uint64_t max_rows  = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t row_bytes = 0; // 0: the family's gguf_iq4_nl row
+    std::uint64_t row_bytes = 0; // 0: the family's default row
 };
 
 std::uint64_t parse_count(std::string_view text, const char* option) {
@@ -152,7 +152,7 @@ struct Hash {
     std::uint64_t table_rows    = 0;
     std::uint64_t fingerprint   = 0;
     std::uint32_t per_token     = 0; // rows each token addresses
-    std::uint64_t iq4_row_bytes = 0; // the family's gguf_iq4_nl row
+    std::uint64_t default_row_bytes = 0; // the family's default row
 
     explicit Hash(const std::filesystem::path& model) {
         const artifact::Reader reader(model);
@@ -194,7 +194,8 @@ struct Hash {
             for (const auto rows : config.engram.layer_rows) { table_rows += rows; }
             engram.emplace(config.engram, token_map);
             per_token     = engram->rows_per_token();
-            iq4_row_bytes = models::deepseek_v41::kEngramRowBytes;
+            default_row_bytes = models::deepseek_v41::engram_row_bytes(
+                reader.directory().component("engram").config.at("format").get<std::string>());
         } else {
             const auto config = models::qwen4_exp::parse_text_config(text.config);
             constants         = models::qwen4_exp::derive_ngram_hash_constants(config.ngram);
@@ -203,7 +204,7 @@ struct Hash {
             table_rows        = constants->rows;
             fingerprint       = models::qwen4_exp::ngram_hash_fingerprint(*constants);
             per_token         = constants->heads();
-            iq4_row_bytes     = 90;
+            default_row_bytes     = 90;
         }
         if (table_rows > std::numeric_limits<std::uint32_t>::max()) {
             throw std::runtime_error("the table has more rows than a profile addresses");
@@ -309,7 +310,7 @@ int evaluate(const Options& options, const Hash& hash) {
     const NgramProfile profile = models::qwen4_exp::read_ngram_profile(options.evaluate);
     models::qwen4_exp::check_ngram_profile(profile, hash.table_rows, hash.fingerprint,
                                            options.evaluate);
-    const std::uint64_t row_bytes = options.row_bytes != 0 ? options.row_bytes : hash.iq4_row_bytes;
+    const std::uint64_t row_bytes = options.row_bytes != 0 ? options.row_bytes : hash.default_row_bytes;
     constexpr std::uint32_t kAbsent = std::numeric_limits<std::uint32_t>::max();
     std::vector<std::uint32_t> rank(static_cast<std::size_t>(hash.table_rows), kAbsent);
     for (std::size_t i = 0; i < profile.rows.size(); ++i) {

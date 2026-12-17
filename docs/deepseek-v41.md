@@ -254,7 +254,7 @@ from the release:
 
 - **The Engram table.** The release stores it as FP8 E4M3 rows with an E8M0 scale per 32 values,
   which llama.cpp (`b74d39007538b9785dba36efee303149a0acb4f6`) writes to BF16 exactly;
-  `llama-quantize` writes IQ4_NL, the one row format the engine reads, as Unsloth and ISTA-DASLab
+  `llama-quantize` writes IQ4_NL for this example, as Unsloth and ISTA-DASLab
   publish the 1017 table. Its rows differ from 1017's, so it is a table artifact of its own with its
   own digest. The hot-row profile depends only on the tokens and the Engram hash, which 1214 keeps,
   so the table carries the 1017 table's broad profile.
@@ -538,9 +538,11 @@ Prefill rates, the outputs and the cost of a stopped prompt are
 ## The Engram table
 
 The two Engram blocks read 24 rows per token each (the 2-, 3- and 4-grams ending at the position,
-hashed per head), IQ4_NL rows of 256 values. IQ4_NL is the only row format the engine reads here, so
-the model has no larger table to prefer ([which table to use](qwen3-8-flash-next.md#which-table-to-use)).
-Before each pass the executor reads the rows it addresses and copies them to the device:
+hashed per head). Each row holds 256 values, encoded in IQ4_NL (144 bytes) or Q5_K (176 bytes).
+The converter keeps the encoded bytes. For a split GGUF, give `--source gguf=` the first shard
+and `--source engram=` the shard containing `per_layer_token_embd.weight`. The model records
+the format and SHA-256 of these rows even if the table lives in a separate artifact. A replacement
+must match both. The executor stages each pass's rows and decodes them into BF16 on the GPU.
 
 - **Where it is stored.** In its own artifact: the model names the table by digest, and
   `--ngram-table PATH` supplies it (NInfer refuses a table with another digest). A model run without
@@ -571,8 +573,8 @@ Before each pass the executor reads the rows it addresses and copies them to the
 A row depends on its token and the three before it and nothing else, so `ninfer-ngram-profile`
 counts the rows a corpus reads from its tokens alone, without running the model, and ranks them by
 reads ([Flash-Next's hot-row profile](qwen3-8-flash-next.md#the-n-gram-rows) describes the tool and
-its file). Given a DeepSeek-V4.1 artifact it hashes the Engram's 48 rows a token and sizes a row at
-144 bytes. A profile names the table's row count and a fingerprint of the Engram hash (the n-gram
+its file). Given a DeepSeek-V4.1 artifact it hashes the Engram's 48 rows a token and uses the model's
+stored row size by default. A profile names the table's row count and a fingerprint of the Engram hash (the n-gram
 sizes, heads, pad id, each block's multipliers, primes and offsets, and the model's token map);
 NInfer refuses one that differs, repeats a row or names a row past the table.
 
@@ -588,7 +590,7 @@ leading rows serve this share of reads per RAM budget:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Held-out row hits | 18.4% | 23.4% | 28.1% | 32.8% | 37.7% | 43.1% | 47.6% |
 
-At the default 4,096 MiB the RAM holds 29,117,807 rows. A row of 144 bytes and 48 reads a token give
+For the IQ4_NL table at the default 4,096 MiB the RAM holds 29,117,807 rows. A row of 144 bytes and 48 reads a token give
 lower hit rates per MiB than Flash-Next's 90-byte rows and 16 reads a token. Hits measure row reuse,
 not speed or quality.
 

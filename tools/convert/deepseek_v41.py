@@ -22,7 +22,7 @@ ISTA-DASLab's llama.cpp branch keeps the hash in integer tensors, the gate as `e
 Coder keeps 192 of 384 per block) converts as the release's model with its GGUF's expert count.
 
 The Engram tables (`--source engram=DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`) form the `engram`
-component: one table of IQ4_NL rows, the first Engram block's rows then the second's, which the
+component: one table of IQ4_NL or Q5_K rows, the first Engram block's rows then the second's, which the
 model names by the SHA-256 of its bytes. Both layouts hold the same bytes: llama.cpp's as one
 `per_layer_token_embd` tensor, the earlier one as a tensor per Engram block. `--components
 text,engram` stores the model with its table, `text` the model alone (its table read from a table
@@ -110,7 +110,7 @@ STQ_PACK_KEYS = ("vocab_size", "hidden_size", "moe_intermediate_size", "num_hidd
                  "num_attention_heads", "head_dim", "q_lora_rank", "o_lora_rank", "o_groups",
                  "num_nextn_predict_layers", "swiglu_limit", "rms_norm_eps", "sliding_window",
                  "hc_mult", "hc_eps", "hc_sinkhorn_iters", "routed_scaling_factor")
-TABLE_FORMAT = "gguf_iq4_nl"
+TABLE_FORMATS = {"IQ4_NL": "gguf_iq4_nl", "Q5_K": "gguf_q5_k"}
 # The Engram rows: llama.cpp's one tensor of every Engram block's rows, block after block, or the
 # earlier layout's tensor per Engram block.
 TABLE_TENSOR = "per_layer_token_embd.weight"
@@ -784,11 +784,15 @@ def table_tensors(table: GGUFFile, config: dict) -> list[tuple[str, int]]:
         raise ValueError(f"{table.path}: expected the release's Engram GGUF ({TABLE_TENSOR}, or "
                          "deepseek41-engram tables)")
     width = config["engram_head_dim"]
+    kind = table.info(parts[0][0]).type_name
+    if kind not in TABLE_FORMATS or (kind == "Q5_K" and width != 256):
+        raise ValueError(f"{table.path}: expected IQ4_NL or 256-wide Q5_K Engram rows, "
+                         f"found {kind} with width {width}")
     for name, count in parts:
         info = table.info(name)
-        if info.shape != (count, width) or info.type_name != "IQ4_NL":
+        if info.shape != (count, width) or info.type_name != kind:
             raise ValueError(f"{table.path}: {name} is {info.type_name} {info.shape}; "
-                             f"expected IQ4_NL ({count}, {width})")
+                             f"expected {kind} ({count}, {width})")
     return parts
 
 
@@ -1138,7 +1142,7 @@ def _engram_table(model):
 
 
 def configure_engram(model, recipe, table) -> None:
-    """Bind the IQ4_NL table rows and record the digest of their stored bytes."""
+    """Bind the encoded table rows and record the digest of their stored bytes."""
 
     if not isinstance(table, GGUFFile):
         raise ValueError("--source engram must name the release's Engram GGUF")
@@ -1147,21 +1151,23 @@ def configure_engram(model, recipe, table) -> None:
               "engram_num_embeddings": descriptor["layer_rows"],
               "engram_head_dim": descriptor["row_width"]}
     source = engram_table_source(table, config)
-    if source.read_encoded(0, 1).format != TABLE_FORMAT:
-        raise ValueError("the Engram GGUF must hold IQ4_NL rows")
-    descriptor["format"] = TABLE_FORMAT
-    size = sum(table.info(name).nbytes for name, _ in table_tensors(table, config))
+    parts = table_tensors(table, config)
+    fmt = TABLE_FORMATS[table.info(parts[0][0]).type_name]
+    if source.read_encoded(0, 1).format != fmt:
+        raise ValueError(f"the Engram GGUF must hold {fmt} rows")
+    descriptor["format"] = fmt
+    size = sum(table.info(name).nbytes for name, _ in parts)
     print(f"hashing the Engram table ({size / 1e9:.1f} GB)", flush=True)
     descriptor["table_sha256"] = table_digest(table, config)
     if "engram/table" in model.parameters:
-        recipe.assign("engram/table", format=TABLE_FORMAT, method=import_encoded, source=source)
+        recipe.assign("engram/table", format=fmt, method=import_encoded, source=source)
 
 
 def deepseek_v41_gguf(model, recipe, sources):
     """Every matrix keeps its GGUF blocks, the vision tower's its BF16 values; vectors are FP32 (the
     drafter's Markov tables BF16, as stored). A block's query-latent and key/value projections share one parent when the GGUF stores
     them in one format, as do the shared expert's gate and up rows, the drafter's blocks as the
-    backbone's. The Engram table keeps its IQ4_NL rows (`--source engram`, always read: the model
+    backbone's. The Engram table keeps its encoded rows (`--source engram`, always read: the model
     records the digest of its table even when the rows go into an artifact of their own)."""
 
     configure_engram(model, recipe, sources["engram"])

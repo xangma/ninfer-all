@@ -34,7 +34,7 @@
 //    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
 //    and NVFP4's 4-bit activations on Blackwell),
 //    moe_combine (weighted rows and 2^-32 fixed-point sums).
-//  - engram_rows (IQ4_NL), engram_gate (image rows passed through); the Engram hash ids of dead
+//  - engram_rows (IQ4_NL and Q5_K), engram_gate (image rows passed through); the Engram hash ids of dead
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
 //  - guard_columns (in one call and in calls of six columns) and unscale_columns, ring_copy,
@@ -2146,7 +2146,7 @@ void engram_rows(std::mt19937& rng) {
         std::memcpy(rows.data() + b, &d, 2);
     }
     DeviceBuffer dr = upload(rows), out(std::size_t(count) * 256 * 2);
-    k::engram_rows(as<std::uint8_t>(dr), count, as<bf16>(out), nullptr);
+    k::engram_rows(as<std::uint8_t>(dr), count, row_bytes, as<bf16>(out), nullptr);
     sync("engram_rows");
     const auto got    = download<bf16>(out, std::size_t(count) * 256);
     std::size_t wrong = 0;
@@ -2162,6 +2162,44 @@ void engram_rows(std::mt19937& rng) {
         }
     }
     report(wrong == 0, "engram_rows IQ4_NL: " + std::to_string(wrong) + " wrong");
+}
+
+// Decode independently from the packed 6-bit scales, minima and 5-bit codes.
+void engram_rows_q5(int count) {
+    constexpr int stride = 176;
+    std::mt19937 rng(1214);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(1e-5f, 0.01f);
+    std::vector<std::uint8_t> rows(std::size_t(count) * stride);
+    for (auto& b : rows) { b = std::uint8_t(byte(rng)); }
+    for (std::size_t r = 0; r < rows.size(); r += stride) {
+        const __half dm[2] = {__float2half(scale(rng)), __float2half(scale(rng))};
+        std::memcpy(rows.data() + r, dm, sizeof(dm));
+    }
+    DeviceBuffer dr = upload(rows), out(std::size_t(count) * 256 * 2);
+    k::engram_rows(as<std::uint8_t>(dr), count, stride, as<bf16>(out), nullptr);
+    sync("engram_rows_q5");
+    const auto got = download<bf16>(out, std::size_t(count) * 256);
+    std::size_t wrong = 0;
+    for (int row = 0; row < count; ++row) {
+        const auto* b = rows.data() + std::size_t(row) * stride;
+        __half dm[2];
+        std::memcpy(dm, b, sizeof(dm));
+        const auto* s = b + 4;
+        for (int g = 0; g < 8; ++g) {
+            const int sc = g < 4 ? s[g] & 63 : (s[g + 4] & 15) + (s[g - 4] >> 6) * 16;
+            const int mn = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) + (s[g] >> 6) * 16;
+            for (int j = 0; j < 32; ++j) {
+                const int lo = (b[48 + (g / 2) * 32 + j] >> ((g % 2) * 4)) & 15;
+                const int q = lo + ((b[16 + j] >> g) & 1) * 16;
+                const double value = double(__half2float(dm[0])) * sc * q -
+                                     double(__half2float(dm[1])) * mn;
+                wrong += val(got[std::size_t(row) * 256 + g * 32 + j]) != bf(value) ? 1 : 0;
+            }
+        }
+    }
+    report(wrong == 0, "engram_rows Q5_K " + std::to_string(count) + " rows: " +
+                           std::to_string(wrong) + " wrong");
 }
 
 // With `images`, odd rows are an image's, which the Engram leaves as they are.
@@ -2877,6 +2915,8 @@ int main() {
         moe_combine(9, rng);
 
         engram_rows(rng);
+        engram_rows_q5(24);    // one token
+        engram_rows_q5(65544); // across the bridge's grid.y limit
         engram_gate(3, rng);
         engram_gate(4, rng, true);
         engram_dead();

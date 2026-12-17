@@ -506,6 +506,35 @@ def test_the_model_and_its_table_convert_apart(tmp_path):
         assert directory.components["engram"]["config"]["table_sha256"] == digest
 
 
+def test_q5_k_engram_keeps_encoded_rows_and_digest(tmp_path, monkeypatch):
+    from tools.artifact.reader import Artifact
+
+    monkeypatch.setitem(globals(), "ENGRAM_DIM", 256)
+    hf, first, table, _ = _release(tmp_path)
+    rows = np.random.default_rng(73).integers(0, 256, (ENGRAM_ROWS, 176), dtype=np.uint8)
+    write_gguf(table, {"general.architecture": "deepseek41"},
+               [("per_layer_token_embd.weight", (ENGRAM_ROWS, 256), TYPE_Q5_K, rows.tobytes())])
+    for components in (("text",), ("engram",), ("text", "engram")):
+        with Artifact(_convert(tmp_path, hf, first, table, components)) as artifact:
+            directory = artifact.directory
+            config = directory.components["engram"]["config"]
+            assert config["format"] == "gguf_q5_k"
+            assert config["table_sha256"] == hashlib.sha256(rows.tobytes()).hexdigest()
+            if "engram" in components:
+                name = directory.bindings["engram/table"]["object"]
+                assert artifact.read_object(name) == rows.tobytes()
+
+
+def test_engram_rejects_mixed_table_formats(tmp_path):
+    table = tmp_path / "mixed.gguf"
+    write_gguf(table, {"general.architecture": "deepseek41-engram"},
+               [("blk.0.engram_embd.weight", (2, 256), TYPE_Q5_K, bytes(2 * 176)),
+                ("blk.1.engram_embd.weight", (3, 256), TYPE_IQ4_NL, bytes(3 * 144))])
+    config = {"engram_layer_ids": [0, 1], "engram_num_embeddings": [2, 3], "engram_head_dim": 256}
+    with GGUFFile(table) as source, pytest.raises(ValueError, match="expected Q5_K"):
+        deepseek_v41.table_tensors(source, config)
+
+
 def test_the_engram_fingerprint_matches_the_engine():
     # tests/models/deepseek_v41/test_engram_table.cpp computes the same value for this hash.
     config = {"engram_layer_ids": [1, 3], "engram_num_embeddings": [40, 50],

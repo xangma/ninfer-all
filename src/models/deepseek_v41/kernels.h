@@ -360,8 +360,9 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream);
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream);
 
-// IQ4_NL rows of 256 values (144 bytes each) as BF16.
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream);
+// IQ4_NL (144 bytes) or Q5_K (176 bytes) rows of 256 values as BF16.
+void engram_rows(const std::uint8_t* rows, int count, std::uint32_t row_bytes,
+                 __nv_bfloat16* out, cudaStream_t stream);
 
 // The Engram's addition to each stream: key[s] and value from bf16(kv[t]) ([S][H] keys, then H
 // values),

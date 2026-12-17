@@ -1,4 +1,5 @@
 #include "ninfer/expert_limits.h"
+#include "models/deepseek_v41/engram_format.h"
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
@@ -2259,8 +2260,24 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     check_launch("moe_combine");
 }
 
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream) {
+void engram_rows(const std::uint8_t* rows, int count, std::uint32_t row_bytes,
+                 __nv_bfloat16* out, cudaStream_t stream) {
     if (count <= 0) { return; }
+    if (row_bytes == kEngramQ5RowBytes) {
+        // The bridge maps rows to grid.y. Large prompt spans can exceed that dimension.
+        while (count > 0) {
+            const int batch = std::min(count, 65535);
+            ops::gguf::dequantize_rows(ops::gguf::GgmlType::Q5_K, rows, row_bytes, 256,
+                                       nullptr, batch, out, 256, stream);
+            rows += std::size_t(batch) * row_bytes;
+            out += std::size_t(batch) * 256;
+            count -= batch;
+        }
+        return;
+    }
+    if (row_bytes != kEngramIq4RowBytes) {
+        throw std::invalid_argument("DeepSeek-V4.1: unsupported Engram row size");
+    }
     const std::int64_t values = std::int64_t(count) * 256;
     engram_rows_kernel<<<blocks_for(values, 256), 256, 0, stream>>>(rows, values, out);
     check_launch("engram_rows");

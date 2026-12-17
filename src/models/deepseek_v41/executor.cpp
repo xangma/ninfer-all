@@ -424,8 +424,9 @@ struct Executor::Impl {
     int candidate_keep = 0, candidate_block = 0;
     int candidate_rows = 0; // the positions a row's candidate mask covers
     // The Engram: the hash, each sequence's history, and the rows of a pass (pinned ids and rows,
-    // then on the device: [Engram block][rows of the pass][columns] rows of 144 bytes).
+    // then on the device: [Engram block][rows of the pass][columns] encoded rows).
     EngramHasher hasher;
+    std::uint32_t engram_row_bytes_ = 0;
     std::unique_ptr<qwen4_exp::NgramTableReader> engram;
     std::vector<EngramHasher::History> histories;
     std::vector<std::vector<std::int32_t>> verified; // a verification's tokens until commit
@@ -519,6 +520,12 @@ struct Executor::Impl {
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
           hasher(m.config().engram, m.engram_token_map()) {
+        if (options.engram_table) {
+            engram_row_bytes_ = options.engram_table->row_bytes;
+            if (engram_row_bytes_ != kEngramIq4RowBytes && engram_row_bytes_ != kEngramQ5RowBytes) {
+                throw std::invalid_argument("DeepSeek-V4.1: unsupported Engram row size");
+            }
+        }
         if (options.sequences == 0 || options.prefill_chunk == 0 || options.max_context == 0) {
             throw std::invalid_argument("deepseek_v41 executor: invalid options");
         }
@@ -786,10 +793,10 @@ struct Executor::Impl {
                                                                    options.engram_read);
             for (int i = 0; i < (options.engram_read_ahead ? 2 : 1); ++i) {
                 engram_sets[i].ids    = std::make_unique<PinnedHostBuffer>(engram_rows * 8);
-                engram_sets[i].rows   = std::make_unique<PinnedHostBuffer>(engram_rows * kEngramRowBytes);
+                engram_sets[i].rows   = std::make_unique<PinnedHostBuffer>(engram_rows * engram_row_bytes_);
                 engram_sets[i].copied = std::make_unique<CudaCompletionEvent>(device);
             }
-            d_engram = DeviceBuffer(engram_rows * kEngramRowBytes);
+            d_engram = DeviceBuffer(engram_rows * engram_row_bytes_);
             engram_scratch.resize(engram_rows);
         }
         if (options.vision_max_patches > 0) { plan_vision(rows); }
@@ -1749,7 +1756,7 @@ struct Executor::Impl {
         if (free <= fixed + 2 * bank) { return 0; }
         const std::uint64_t room = free - fixed - 2 * bank;
         const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
-                                                                    kEngramRowBytes : 0);
+                                                                    engram_row_bytes_ : 0);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
@@ -2383,8 +2390,8 @@ struct Executor::Impl {
         auto* ids = static_cast<std::uint64_t*>(set.ids->data());
         engram_ids(t, ids);
         const std::size_t n = t * per;
-        engram->read_rows({ids, n}, {static_cast<std::uint8_t*>(set.rows->data()), n * kEngramRowBytes});
-        CUDA_CHECK(cudaMemcpyAsync(d_engram.p, set.rows->data(), n * kEngramRowBytes,
+        engram->read_rows({ids, n}, {static_cast<std::uint8_t*>(set.rows->data()), n * engram_row_bytes_});
+        CUDA_CHECK(cudaMemcpyAsync(d_engram.p, set.rows->data(), n * engram_row_bytes_,
                                    cudaMemcpyHostToDevice, stream));
         set.copied->record(stream);
     }
@@ -2431,7 +2438,7 @@ struct Executor::Impl {
         auto* ids = static_cast<std::uint64_t*>(set.ids->data());
         engram_ids(t, ids);
         const std::size_t n = t * hasher.rows_per_token();
-        engram->submit({ids, n}, {static_cast<std::uint8_t*>(set.rows->data()), n * kEngramRowBytes});
+        engram->submit({ids, n}, {static_cast<std::uint8_t*>(set.rows->data()), n * engram_row_bytes_});
         ahead.pending  = true;
         ahead.sequence = sequence;
         ahead.first    = first;
@@ -2459,7 +2466,7 @@ struct Executor::Impl {
         engram_set          = 1 - engram_set;
         EngramSet& set      = engram_sets[std::size_t(engram_set)];
         const std::size_t n = tokens.size() * hasher.rows_per_token();
-        CUDA_CHECK(cudaMemcpyAsync(d_engram.p, set.rows->data(), n * kEngramRowBytes,
+        CUDA_CHECK(cudaMemcpyAsync(d_engram.p, set.rows->data(), n * engram_row_bytes_,
                                    cudaMemcpyHostToDevice, stream));
         set.copied->record(stream);
         return true;
@@ -2526,8 +2533,8 @@ struct Executor::Impl {
         Tensor e          = alloc_bf16(columns * int(config.engram.head_dim), t);
         kernels::engram_rows(static_cast<const std::uint8_t*>(d_engram.p) +
                                  (std::size_t(p.engram) * block + std::size_t(s.row) * columns) *
-                                     kEngramRowBytes,
-                             rows, static_cast<__nv_bfloat16*>(e.data), stream);
+                                     engram_row_bytes_,
+                             rows, engram_row_bytes_, static_cast<__nv_bfloat16*>(e.data), stream);
         const int kv_rows = (streams + 1) * hidden;
         auto* kv          = alloc<float>(std::size_t(t) * kv_rows);
         project(e, p.engram_projection, kv, kv_rows);
