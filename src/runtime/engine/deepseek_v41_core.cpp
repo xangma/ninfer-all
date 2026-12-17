@@ -1469,6 +1469,10 @@ struct DeepSeekV41Core::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
+        // A match through the turn closure is a replay, not an edit inside the message.
+        // If that closure is no longer resident, use the prompt's own prefill boundaries.
+        // A history-dependent extra split here can change the target's greedy choice.
+        if (r.closed_at < r.prompt_tokens.size() && r.departs >= r.closed_at) { return; }
         std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
         for (const MediaMark& mark : r.media) {
             if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
@@ -1555,16 +1559,21 @@ struct DeepSeekV41Core::Impl {
         stats.host_kv_occupied_bytes = store.host_used();
     }
 
-    // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
-    // closed at, and where it ended.
-    void retire(std::uint32_t s) {
-        Slot& slot          = slots[s];
+    // Keep the previous prompt's checkpoint only while it still describes this sequence.
+    void store_anchor(std::uint32_t s) {
+        const Slot& slot    = slots[s];
         const bool anchored = !slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
         if (anchored) {
             store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot,
                         slot.anchor_path);
         }
+    }
+
+    // Keep both the checkpoint and the endpoint before replacing a sequence.
+    void retire(std::uint32_t s) {
+        Slot& slot = slots[s];
+        store_anchor(s);
         // A request stopped inside a prefill step leaves the decoder blocks' state incomplete.
         if (slot.fed != slot.anchor && !slot.disposable && instance.executor->resumable(s)) {
             store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
@@ -1745,6 +1754,13 @@ struct DeepSeekV41Core::Impl {
             slot.anchor.clear();
             slot.media.clear();
             slot.anchor_media.clear();
+        }
+        // A direct continuation skips retire() and will replace the only device checkpoint.
+        // Keep the earlier turn in the existing bounded image store before that happens.
+        // A restore from the store or a reset already retired and cleared the old anchor.
+        if (reused != 0 && !slot.disposable && slot.anchor_path == PrefixReusePath::PrivateTurnClosure &&
+            slot.anchor.size() >= kMinStoredTokens && slot.anchor.size() < r.anchor_at) {
+            store_anchor(s);
         }
         // The sequence runs LoopCD-Hidden as the prompt does from here on.
         executor.set_loop_cd(s, !r.loop_cd_off);

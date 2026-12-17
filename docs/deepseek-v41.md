@@ -857,7 +857,12 @@ keeps instead of prefilling those tokens again:
   whose template renders what follows that message differently.
 - **From host memory.** Before another request takes a sequence, what it held goes to an image in
   pinned host memory: the window rings, the compressor tails and the compressed caches up to its
-  length. A prompt on any sequence resumes from the longest image it starts with. `--host-kv-mib`
+  length. Before a conversation advances on the same sequence, a non-disposable turn closure
+  of at least 1,024 tokens can also go to this store. Replaying a retained turn resumes from
+  its checkpoint. A match through a whole turn closure adds no extra prefill split inside
+  that message, even if the checkpoint has since been evicted. A genuine edit inside a
+  message still allows a checkpoint before the edit. A prompt on any sequence resumes
+  from the longest image it starts with. `--host-kv-mib`
   (or `--host-cache-mib`) sets the store.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
