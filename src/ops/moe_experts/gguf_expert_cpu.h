@@ -138,6 +138,8 @@ void swiglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
 void geglu_scalar(const float*, const float*, std::size_t, std::uint16_t*);
 void clamped_swiglu_scalar(const float*, const float*, std::size_t, float, float, std::uint16_t*);
 #if defined(NINFER_CPU_EXPERT_X86)
+void unpack_q8_avx2(const std::int8_t* from, const std::uint16_t* ds, int groups,
+                    std::int8_t* codes, float* scales, float* values, std::int32_t* sums);
 void rows_avx2(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);
 #    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
 void rows_avx_vnni(const GgufCpuMatrix&, const GgufCpuActivation&, int, int, float*, std::size_t);

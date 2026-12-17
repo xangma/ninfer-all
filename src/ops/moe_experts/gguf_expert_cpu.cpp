@@ -726,6 +726,14 @@ void GgufCpuActivation::load_q8_1(QType format, const std::int8_t* codes, const 
         const std::int8_t* from = codes + std::size_t(columns[std::size_t(t)]) * k_;
         const std::uint16_t* pair = ds + std::size_t(columns[std::size_t(t)]) * groups_ * 2;
         std::int8_t* to = codes_.data() + std::size_t(t) * k_;
+#if defined(NINFER_CPU_EXPERT_X86)
+        if (!lanes && gguf_cpu_backend_avx2(GgufCpuBackend::Automatic)) {
+            const auto offset = std::size_t(t) * groups_;
+            gguf_cpu_detail::unpack_q8_avx2(from, pair, groups_, to, scales_.data() + offset,
+                                           value_sums_.data() + offset, sums_.data() + offset);
+            continue;
+        }
+#endif
         for (int g = 0; g < groups_; ++g) {
             std::int32_t sum = 0;
             for (int i = 0; i < 32; ++i) {

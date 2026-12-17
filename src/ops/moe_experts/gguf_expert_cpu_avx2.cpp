@@ -37,6 +37,36 @@ inline __m256 negated(__m256 x) { return _mm256_xor_ps(x, _mm256_set1_ps(-0.0F))
 
 } // namespace
 
+// Each input group is 32 contiguous signed bytes and a pair of binary16
+// values. Preserve the integer sums too, even when this format ignores them.
+void unpack_q8_avx2(const std::int8_t* from, const std::uint16_t* ds, int groups,
+                    std::int8_t* codes, float* scales, float* values, std::int32_t* sums) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int g = 0; g < groups; ++g) {
+        const auto row = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(from + 32 * g));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(codes + 32 * g), row);
+        const auto pairs = _mm256_maddubs_epi16(ones, row);
+        const auto quads = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        auto parts = _mm_add_epi32(_mm256_castsi256_si128(quads), _mm256_extracti128_si256(quads, 1));
+        parts = _mm_add_epi32(parts, _mm_srli_si128(parts, 8));
+        sums[g] = _mm_cvtsi128_si32(_mm_add_epi32(parts, _mm_srli_si128(parts, 4)));
+    }
+    int g = 0;
+    for (; g + 8 <= groups; g += 8) {
+        const auto* pair = ds + 2 * g;
+        const auto lo = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pair)));
+        const auto hi = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pair + 8)));
+        const auto s = _mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0));
+        const auto v = _mm256_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1));
+        _mm256_storeu_ps(scales + g, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(s), 0xd8)));
+        _mm256_storeu_ps(values + g, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(v), 0xd8)));
+    }
+    for (; g < groups; ++g) {
+        scales[g] = half_to_float(ds[2 * g]);
+        values[g] = half_to_float(ds[2 * g + 1]);
+    }
+}
+
 void rows_avx2(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                float* y, std::size_t y_stride) {
     rows_x86(w, x, row_begin, row_end, y, y_stride);

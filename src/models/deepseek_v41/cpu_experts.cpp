@@ -9,6 +9,9 @@
 #include "ops/common/fixed_point.cuh"
 
 #include <algorithm>
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <emmintrin.h>
+#endif
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -79,7 +82,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const auto* scales  =
         reinterpret_cast<const float*>(base + activation_bytes(tokens) + weight_bytes(tokens));
     auto* sums = reinterpret_cast<std::uint64_t*>(work.products);
-    std::memset(sums, 0, std::size_t(tokens) * hidden_ * 8);
+
 
     const std::size_t count = work.experts.size();
     if (jobs_.size() < count) { jobs_.resize(count); }
@@ -154,6 +157,11 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     run(work.pool, tasks.size(), [&](std::size_t index) {
         const int begin = tasks[index].begin;
         const int end   = tasks[index].end;
+        // Clear only this worker's rows, in parallel with the other down tasks.
+        for (int token = 0; token < tokens; ++token) {
+            auto* row = sums + std::size_t(token) * hidden_;
+            std::fill(row + begin, row + end, std::uint64_t{0});
+        }
         for (std::size_t i = 0; i < count; ++i) {
             Job& job = jobs_[i];
             const ops::GgufCpuMatrix w{layer.down, job.down, layer.down_row_bytes, hidden_, width_};
@@ -162,6 +170,22 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                 const float weight = weights[job.pairs[j]];
                 const float* row   = job.rows.data() + j * hidden_;
                 std::uint64_t* sum = sums + std::size_t(job.tokens[j]) * hidden_;
+#if defined(__x86_64__) || defined(_M_X64)
+                // The product and power-of-two scale are exact in FP64. SSE2
+                // converts to int64 with ties to even under the default MXCSR.
+                if (_MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST) {
+                    const auto factor = _mm_set_sd(double(weight) * 0x1p32);
+                    const auto limit = _mm_set_sd(double(ops::kFixedClamp));
+                    const auto low = _mm_set_sd(-double(ops::kFixedClamp));
+                    for (int r = begin; r < end; ++r) {
+                        const auto v = _mm_mul_sd(_mm_set_sd(double(row[r])), factor);
+                        // maxsd selects its second argument on NaN.
+                        const auto clipped = _mm_min_sd(_mm_max_sd(v, low), limit);
+                        sum[r] += static_cast<std::uint64_t>(_mm_cvtsd_si64(clipped));
+                    }
+                    continue;
+                }
+#endif
                 // Two's complement: the GPU's unsigned atomic additions, modulo 2^64.
                 for (int r = begin; r < end; ++r) {
                     sum[r] += static_cast<std::uint64_t>(ops::fixed_product(row[r], weight));
