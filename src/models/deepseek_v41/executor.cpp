@@ -1554,6 +1554,15 @@ struct Executor::Impl {
             transport.cpu.share         = 1.0 - double(dma_share);
             transport.cpu.balance       = !options.expert_dma_share;
             transport.cpu.threads       = options.expert_cpu_threads;
+            if (transport.sequential_prefetch && transport.cpu.balance && options.draft_tokens > 0) {
+                // Verification routes change quickly. Count recent passes and
+                // admit experts on demand without extra speculative transfers.
+                transport.tier.every      = 2;
+                transport.tier.decay      = 0.75F;
+                transport.tier.swaps      = 0;
+                transport.tier.min_gain   = 0.5F;
+                transport.tier.gain_ratio = 1.15F;
+            }
         }
         delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                     std::move(sources), transport);
